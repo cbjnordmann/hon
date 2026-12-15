@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import timedelta
 from typing import Optional
@@ -30,6 +31,11 @@ WH_MODES = {
     "Max": ("2", "max"),
     "BPS": ("3", "bps"),
 }
+# HP250M7-F9 (type HW): machMode 1 = Auto, 2 = Eco, 3 = Electric. Modes that
+# async_set_temperature puts back after the "auto" program has been started.
+HW_KEEP_MODES = ("2", "3")
+HW_RESTORE_POLLS = 8
+HW_RESTORE_INTERVAL = 5
 MACHMODE_TO_MODE = {machmode: name for name, (machmode, _prog) in WH_MODES.items()}
 
 
@@ -209,8 +215,9 @@ class HonHwWaterHeaterEntity(HonWaterHeaterEntity):
     sent with the startProgram "auto" program. Other programs are never used:
     vac does not heat and elec bypasses the heat pump (per the M8 manual), so
     guessing one could leave the tank cold or on the element. Starting "auto"
-    puts the unit in AUTO mode. There are no operation modes: this entity only
-    reports temperatures and sets the target.
+    puts the unit in AUTO mode, so the previous Eco/Electric mode is written back
+    afterwards. There are no operation modes: this entity only reports
+    temperatures and sets the target.
     """
 
     def __init__(self, hass, coordinator, entry, appliance) -> None:
@@ -256,7 +263,27 @@ class HonHwWaterHeaterEntity(HonWaterHeaterEntity):
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
         program = self._setpoint_program()
+        previous_mode = str(self._device.get("machMode"))
         await self._device.start_command(program, {"tempSel": int(temperature)}).send()
         self._attr_target_temperature = int(temperature)
         self.start_watcher()
         self.async_write_ha_state()
+        if previous_mode in HW_KEEP_MODES:
+            self._hass.async_create_task(self._restore_mode(previous_mode))
+
+    async def _restore_mode(self, mode: str) -> None:
+        """Put the unit back in the mode it had before the "auto" program ran.
+
+        Starting "auto" to send tempSel switches machMode to 1 (Auto), which
+        heats around the clock. Wait until the unit reports the switch, then
+        write the previous machMode (2 = Eco, 3 = Electric) back.
+        """
+        for _ in range(HW_RESTORE_POLLS):
+            await asyncio.sleep(HW_RESTORE_INTERVAL)
+            await self._coordinator.async_request_refresh()
+            if str(self._device.get("machMode")) != mode:
+                break
+        if str(self._device.get("machMode")) == mode:
+            return
+        await self._coordinator.async_set({"onOffStatus": "1", "machMode": mode})
+        await self._coordinator.async_request_refresh()
